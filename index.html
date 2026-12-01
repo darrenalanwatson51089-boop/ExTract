@@ -22,7 +22,35 @@ for(const [id,title] of defs){const box=document.createElement('div');if(['certi
 function setPhoto(kind,file){if(!file)return;if(!file.type.startsWith('image/')){alert('Please select an image file');return}photos[kind]=file;const url=URL.createObjectURL(file);objectUrls.push(url);const img=$(kind+'Preview');img.src=url;img.style.display='block';$(kind+'Status').textContent='Selected: '+file.name+' ('+Math.round(file.size/1024)+' KB)';$('scanStatus').textContent='';}
 for(const [id,kind] of [['nameCamera','name'],['nameGallery','name'],['tagCamera','tag'],['tagGallery','tag']])$(id).addEventListener('change',e=>setPhoto(kind,e.target.files?.[0]));
 $('clearPhotos').onclick=()=>{photos.name=photos.tag=null;for(const kind of ['name','tag']){$(kind+'Preview').removeAttribute('src');$(kind+'Preview').style.display='none';$(kind+'Status').textContent='No '+(kind==='name'?'nameplate':'equipment/tag')+' photo selected'}for(const id of ['nameCamera','nameGallery','tagCamera','tagGallery'])$(id).value='';$('scanStatus').textContent='Photos cleared.'};
-function toDataURL(file){return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=()=>reject(new Error('Could not read photo'));reader.readAsDataURL(file)})}
+
+function toDataURL(file) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    const url = URL.createObjectURL(file);
+
+    img.onload = () => {
+      const scale = Math.min(1, 1600 / Math.max(img.width, img.height));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.round(img.width * scale);
+      canvas.height = Math.round(img.height * scale);
+
+      canvas.getContext('2d').drawImage(
+        img, 0, 0, canvas.width, canvas.height
+      );
+
+      URL.revokeObjectURL(url);
+      resolve(canvas.toDataURL('image/jpeg', 0.85));
+    };
+
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error('Could not process photograph'));
+    };
+
+    img.src = url;
+  });
+}
+  
 function extractJson(raw){if(raw && typeof raw==='object'){if(raw.fields&&typeof raw.fields==='object')return raw.fields;if(raw.data&&typeof raw.data==='object')return raw.data;return raw}return {}}
 $('scan').onclick=async()=>{if(!photos.name){$('scanStatus').textContent='Select or take a nameplate photograph first.';return}const endpoint=$('endpoint').value.trim().replace(/\/+$/,'');if(!/^https:\/\//i.test(endpoint)){$('scanStatus').textContent='Enter a valid HTTPS Worker URL.';return}const button=$('scan');button.disabled=true;$('scanStatus').textContent='Scanning photograph…';try{const dataUrl=await toDataURL(photos.name);const base64=dataUrl.split(',')[1];const response=await fetch(endpoint+'/scan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({image:base64,mimeType:photos.name.type||'image/jpeg'})});const raw=await response.text();let json;try{json=JSON.parse(raw)}catch{throw new Error('Worker returned non-JSON ('+response.status+'): '+raw.slice(0,140))}if(!response.ok)throw new Error(json.error?.message||json.error||'HTTP '+response.status);const data=extractJson(json);const aliases={tag:['asset_tag','assetTag'],manufacturer:['make'],model:['model_type','type'],serial:['serial_number','serialNumber'],certificate:['certificate_number','atex_iecex_certificate'],exmark:['ex_marking','full_ex_marking'],protection:['protection_technique'],gasgroup:['equipment_gas_group'],tempclass:['temperature_class','equipment_temperature_class'],ip:['ip_rating'],voltage:['voltage_rating']};let count=0;for(const [id] of defs){if(['zone','areagroup','areatemp'].includes(id))continue;let val=data[id];if(val==null)for(const key of aliases[id]||[])if(data[key]!=null){val=data[key];break}if(typeof val==='string'||typeof val==='number'){ $(id).value=String(val);count++}}$('verified').value='Draft — not verified';$('scanStatus').textContent=count?'AI returned '+count+' fields. Check every field against the nameplate before marking verified.':'Scanner responded, but no recognised equipment fields were returned. Check the Worker response format.';save();report()}catch(err){$('scanStatus').textContent='Scan unsuccessful: '+err.message+'\nCheck that the Worker has a POST /scan route, CORS permits your site, and the OpenAI key is configured as a Worker secret.'}finally{button.disabled=false}};
 function answer(i){return document.querySelector('input[name="q'+i+'"]:checked')?.value||'Not answered'}
