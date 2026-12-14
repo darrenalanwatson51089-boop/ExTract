@@ -1,0 +1,157 @@
+/**
+ * ExTract AI Nameplate Scanner — Cloudflare Worker
+ * Route: POST /scan
+ * Secret: OPENAI_API_KEY (set in Cloudflare Worker Settings > Variables and Secrets)
+ * Optional variable: ALLOWED_ORIGINS (comma-separated origins, e.g. https://example.github.io)
+ * Optional variable: OPENAI_MODEL (defaults to gpt-4o-mini)
+ *
+ * Inspector must verify extracted values. This worker does NOT grade inspection results.
+ */
+const MAX_REQUEST_BYTES = 12 * 1024 * 1024;
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const FIELDS = [
+  'manufacturer', 'model', 'serial_number', 'certificate_number', 'ex_marking',
+  'equipment_group', 'equipment_category', 'gas_group', 'temperature_class',
+  'ip_rating', 'voltage', 'frequency', 'power', 'protection_type',
+  'notified_body', 'other_markings', 'notes'
+];
+
+function corsHeaders(request, env) {
+  const origin = request.headers.get('Origin');
+  const allowed = String(env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean);
+  // For initial deployment, allow cross-origin access; set ALLOWED_ORIGINS to restrict it.
+  const permit = !allowed.length ? '*' : (origin && allowed.includes(origin) ? origin : 'null');
+  return {
+    'Access-Control-Allow-Origin': permit,
+    'Access-Control-Allow-Methods': 'POST, OPTIONS, GET',
+    'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Max-Age': '86400',
+    'Vary': 'Origin',
+  };
+}
+function json(data, status, headers) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { ...headers, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }
+  });
+}
+function normalizeImage(body) {
+  // Existing ExTract frontend sends {image: base64, mimeType: 'image/jpeg'}.
+  // Also accept data URLs and common alternative property names.
+  let raw = body.image ?? body.base64 ?? body.image_base64 ?? body.dataUrl ?? body.imageData;
+  let mime = String(body.mimeType ?? body.mime_type ?? body.mediaType ?? 'image/jpeg').toLowerCase();
+  if (raw && typeof raw === 'object') {
+    mime = String(raw.mimeType ?? raw.mime_type ?? mime).toLowerCase();
+    raw = raw.data ?? raw.base64 ?? raw.image;
+  }
+  if (typeof raw !== 'string' || !raw.trim()) throw new Error('No image was received. Select a nameplate photo first.');
+  raw = raw.trim();
+  const match = /^data:(image\/(?:jpeg|jpg|png|webp|gif));base64,([\s\S]+)$/i.exec(raw);
+  if (match) { mime = match[1].toLowerCase(); raw = match[2]; }
+  if (mime === 'image/jpg') mime = 'image/jpeg';
+  if (!['image/jpeg', 'image/png', 'image/webp', 'image/gif'].includes(mime)) {
+    throw new Error('Unsupported image format. Use JPG, PNG, WEBP or GIF.');
+  }
+  raw = raw.replace(/\s/g, '').replace(/-/g, '+').replace(/_/g, '/');
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(raw) || raw.length < 32 || raw.length % 4 === 1) {
+    throw new Error('The image data is not valid base64.');
+  }
+  const estimatedBytes = Math.floor(raw.length * 3 / 4) - (raw.endsWith('==') ? 2 : raw.endsWith('=') ? 1 : 0);
+  if (estimatedBytes > MAX_IMAGE_BYTES) throw new Error('Image is too large. Please use a smaller photograph (under 8 MB).');
+  return { dataUrl: `data:${mime};base64,${raw}`, mime, estimatedBytes };
+}
+function extractContent(payload) {
+  const content = payload?.choices?.[0]?.message?.content;
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) return content.map(x => x?.text || '').join('\n');
+  return '';
+}
+function parseModelJson(content) {
+  const trimmed = content.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+  try { return JSON.parse(trimmed); } catch {}
+  const start = trimmed.indexOf('{'), end = trimmed.lastIndexOf('}');
+  if (start >= 0 && end > start) return JSON.parse(trimmed.slice(start, end + 1));
+  throw new Error('AI returned an unreadable result. Please retry with a clearer nameplate photograph.');
+}
+function mapFields(result) {
+  const src = result && typeof result === 'object' ? (result.fields && typeof result.fields === 'object' ? result.fields : result) : {};
+  const aliases = {
+    manufacturer: ['make'], model: ['model_type', 'type'], serial_number: ['serial', 'serialNumber'],
+    certificate_number: ['certificate', 'certificateNumber', 'atex_certificate', 'iecex_certificate'],
+    ex_marking: ['exmark', 'exMarking'], equipment_group: ['equipmentGroup'],
+    equipment_category: ['category'], gas_group: ['gasgroup'], temperature_class: ['temp_class', 't_class'],
+    ip_rating: ['ip', 'ipRating'], protection_type: ['protection', 'ex_technique']
+  };
+  const out = {};
+  for (const key of FIELDS) {
+    const value = [key, ...(aliases[key] || [])].map(k => src[k]).find(v => v !== undefined && v !== null && v !== '');
+    out[key] = value === undefined ? '' : (typeof value === 'string' ? value : String(value));
+  }
+  return out;
+}
+export default {
+  async fetch(request, env) {
+    const headers = corsHeaders(request, env);
+    const url = new URL(request.url);
+    if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers });
+    if (request.method === 'GET' && (url.pathname === '/' || url.pathname === '/health')) {
+      return json({ service: 'ExTract AI Scanner', status: 'online', scan_route: '/scan', tag_scan_route: '/scan-tag', configured: Boolean(env.OPENAI_API_KEY) }, 200, headers);
+    }
+    const isTagScan = url.pathname === '/scan-tag';
+    if (url.pathname !== '/scan' && !isTagScan) return json({ error: 'Not found. Use POST /scan or POST /scan-tag.' }, 404, headers);
+    if (request.method !== 'POST') return json({ error: 'Use POST /scan.' }, 405, headers);
+    if (!env.OPENAI_API_KEY) return json({ error: 'OPENAI_API_KEY is not configured as a Cloudflare Worker secret.' }, 500, headers);
+    const contentLength = Number(request.headers.get('content-length') || 0);
+    if (contentLength > MAX_REQUEST_BYTES) return json({ error: 'Request exceeds 12 MB. Try a smaller image.' }, 413, headers);
+    let body;
+    try {
+      const raw = await request.text();
+      if (raw.length > MAX_REQUEST_BYTES) return json({ error: 'Request exceeds 12 MB. Try a smaller image.' }, 413, headers);
+      body = JSON.parse(raw);
+    } catch { return json({ error: 'Expected a JSON request containing an image.' }, 400, headers); }
+    let image;
+    try { image = normalizeImage(body); }
+    catch (err) { return json({ error: err.message }, 400, headers); }
+    const prompt = `Read the industrial Ex/ATEX/IECEx equipment NAMEPLATE in this photograph. Extract ONLY values actually visible on the nameplate. Never invent missing data. Return a single JSON object with string values for these keys: ${FIELDS.join(', ')}. Use empty strings when unreadable or absent. Keep the complete Ex marking exactly as printed when legible. Do not infer installation zone, area classification, or inspection outcome. Do not decide Pass, Fail or N/A. No markdown or explanatory text.`;
+    const tagPrompt = 'Read ONLY the equipment ASSET ID TAG (not the Ex certification/nameplate) in this photo. Return JSON with exactly two string keys: asset_tag and equipment_description. asset_tag is the exact visible unique identifier, preserving letters, digits, hyphens and order. equipment_description is the exact visible description, joining line breaks with spaces. Never guess, invent or infer. If a value is unreadable or absent, use an empty string. Do not return other fields. No markdown.';
+    const activePrompt = isTagScan ? tagPrompt : prompt;
+    let apiResponse;
+    try {
+      apiResponse = await fetch('https://api.openai.com/v1/chat/completions', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${env.OPENAI_API_KEY}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: env.OPENAI_MODEL || 'gpt-4o-mini',
+          temperature: 0,
+          response_format: { type: 'json_object' },
+          messages: [
+            { role: 'system', content: isTagScan ? 'You transcribe visible industrial asset ID tags precisely. Return JSON only. Never invent unreadable text.' : 'You extract exact, visible text from hazardous-area electrical equipment nameplates. Respond with JSON only.' },
+            { role: 'user', content: [{ type: 'text', text: activePrompt }, { type: 'image_url', image_url: { url: image.dataUrl, detail: 'high' } }] }
+          ]
+        })
+      });
+    } catch {
+      return json({ error: 'Could not connect to the AI service. Please try again.' }, 502, headers);
+    }
+    let apiResult;
+    try { apiResult = await apiResponse.json(); }
+    catch { return json({ error: 'The AI service returned an invalid response.' }, 502, headers); }
+    if (!apiResponse.ok) {
+      const message = apiResult?.error?.message || 'AI service request failed.';
+      // Do not reveal keys or request bodies.
+      return json({ error: `AI service error (${apiResponse.status}): ${String(message).slice(0, 240)}` }, 502, headers);
+    }
+    try {
+      const parsed = parseModelJson(extractContent(apiResult));
+      if (isTagScan) {
+        const src = parsed && typeof parsed.fields === 'object' ? parsed.fields : parsed;
+        const clean = v => typeof v === 'string' ? v.trim().slice(0, 250) : '';
+        const extractedTag = { asset_tag: clean(src.asset_tag), equipment_description: clean(src.equipment_description) };
+        return json({ ...extractedTag, fields: extractedTag, success: true }, 200, headers);
+      }
+      const extracted = mapFields(parsed);
+      // Both flat and nested keys support common existing ExTract frontend response parsers.
+      return json({ ...extracted, fields: extracted, success: true }, 200, headers);
+    } catch (err) { return json({ error: err.message }, 502, headers); }
+  }
+};
